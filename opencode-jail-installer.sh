@@ -274,12 +274,21 @@ require_image() {
 # the old FCC. OpenCode's own auto-update is disabled in the image, which
 # makes this build the only update path. `--pull=always` refreshes the base
 # image too; without it Podman only pulls it when it is missing.
+# After a successful build, the previous image (if any) is removed so that
+# only the new image remains.
 build_image() {
   if [[ ! -f "$JAIL_CONTAINERFILE" ]]; then
     echo "ERROR: $JAIL_CONTAINERFILE is missing." >&2
     echo "       Run the installer again: bash opencode-jail-installer.sh" >&2
     exit 1
   fi
+
+  # Capture the old image ID (if it exists) before building
+  local old_image_id=""
+  if podman image exists "$JAIL_IMAGE" 2>/dev/null; then
+    old_image_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
+  fi
+
   echo "==> Building $JAIL_IMAGE (fresh base image, no build cache)"
   if ! podman build \
     --pull=always \
@@ -292,10 +301,19 @@ build_image() {
     echo "ERROR: the image $JAIL_IMAGE could not be built." >&2
     exit 1
   fi
-  local created
+
+  local created new_image_id
   if created="$(podman image inspect --format '{{.Created}}' "$JAIL_IMAGE" 2>/dev/null)"; then
     echo "    -> image created: $created"
   fi
+  new_image_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
+
+  # Remove the old image if it was different from the new one
+  if [[ -n "$old_image_id" && -n "$new_image_id" && "$old_image_id" != "$new_image_id" ]]; then
+    echo "==> Removing old image $old_image_id"
+    podman image rm "$old_image_id" >/dev/null 2>&1 || true
+  fi
+
   return 0
 }
 
