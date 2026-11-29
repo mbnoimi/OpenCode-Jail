@@ -685,6 +685,7 @@ start_fcc_container() {
   podman rm -f "$ADMIN_CONTAINER" >/dev/null 2>&1 || true
   if ! podman run -d \
     --name "$ADMIN_CONTAINER" \
+    --restart=always \
     --network=host \
     --userns=keep-id \
     -v "$JAIL_HOME/fcc:/home/node/.fcc:z" \
