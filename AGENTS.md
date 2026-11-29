@@ -119,8 +119,8 @@ when it is started again.
 |------|--------|
 | `--update` | rebuild the image (`--pull=always --no-cache`: new base image, OpenCode, FCC), refresh the Agency Agents, recreate a running managed `fcc-server` |
 | `--agents-update` | refresh the Agency Agents only |
-| `--fcc-refresh-models` | test `FCC_MODEL_COUNT` (50) random proxy models, keep the working ones in `fcc-models.txt`, rewrite `MODEL_FALLBACKS` in `fcc/.env` |
-| `--fcc-refresh-all-models` | test all models from all providers in random order (`fcc-all-models.txt`; limit via `FCC_ALL_MODEL_COUNT`) |
+| `--fcc-refresh-models` | start `fcc-server` when nothing answers on port 8082, test `FCC_MODEL_COUNT` (50) random proxy models, keep the working ones in `fcc-models.txt`, rewrite `MODEL_FALLBACKS` in `fcc/.env` |
+| `--fcc-refresh-all-models` | the same for all models from all providers in random order (`fcc-all-models.txt`; limit via `FCC_ALL_MODEL_COUNT`) |
 | `--fcc` | launch through Free Claude Code, starting `fcc-server` when nothing answers on port 8082 yet |
 | `--fcc-admin` | make sure `fcc-server` runs in the container `opencode-jail-fcc-admin`, open the admin UI |
 | `--fcc-restart` | recreate that container so it picks up the config saved in the admin UI |

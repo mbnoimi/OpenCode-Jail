@@ -75,7 +75,7 @@ opencode-jail ~/code/my-app    # a project
 | `--fcc-restart` | apply what you saved in the admin UI |
 | `--update` | new base image, new OpenCode, new Free Claude Code, new agents |
 | `--agents-update` | new Agency Agents only |
-| `--fcc-refresh-models` | test 50 random models of the proxy, keep the ones that answer |
+| `--fcc-refresh-models` | test 50 random models of the proxy, keep the ones that answer (starts the proxy when needed) |
 | `--fcc-refresh-all-models` | the same, with every model the proxy advertises |
 
 ## Examples
@@ -122,7 +122,11 @@ opencode-jail --fcc-refresh-all-models   # every model the proxy offers
 
 Both test the models against the proxy and rewrite `MODEL_FALLBACKS` in
 `~/.config/opencode-jail/fcc/.env` with the ones that answer; the primary
-model stays untouched. The proxy has to be running.
+model stays untouched. The proxy does not have to be running: when nothing
+answers on port 8082, the launcher starts it for the test, restarts it
+afterwards so the new list takes effect, and leaves it running. A proxy that
+was already running keeps its old list in memory; apply the new one with
+`opencode-jail --fcc-restart`.
 
 **A new OpenCode, new agents**
 
@@ -168,7 +172,7 @@ one the agent may write to.
 | `--userns=keep-id` fails | no subordinate UID range — see the requirements |
 | permission errors in the workspace | the image was built for another UID: `opencode-jail --update` |
 | no agents installed | `opencode-jail --agents-update` |
-| the model refresh finds no models | the proxy must run: `opencode-jail --fcc-admin` |
+| the model refresh finds no models | no provider is configured yet: `opencode-jail --fcc-admin` |
 
 ## Uninstall
 

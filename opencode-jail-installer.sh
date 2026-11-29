@@ -20,6 +20,7 @@ set -euo pipefail
 #   opencode-jail --update                 new OpenCode, new Free Claude Code, new agents
 #   opencode-jail --agents-update          new Agency Agents only
 #   opencode-jail --fcc-refresh-models     test the models of the local FCC proxy
+#                                          (starts the proxy when it is not running)
 #   opencode-jail --help                   every option of the launcher
 #
 # The script never reads stdin, so it can be piped from curl.
@@ -217,8 +218,8 @@ Arguments:
 Jail maintenance:
       --update                 Rebuild the image (fresh pull, no build cache; OpenCode, FCC) and refresh the agents
       --agents-update          Refresh the Agency Agents only
-      --fcc-refresh-models        Test $FCC_MODEL_COUNT random models of the local FCC proxy
-      --fcc-refresh-all-models    Test all models from all providers (random order)
+      --fcc-refresh-models        Test $FCC_MODEL_COUNT random models of the local FCC proxy (starts it when needed)
+      --fcc-refresh-all-models    Test all models from all providers (random order, starts the proxy when needed)
 
 Free Claude Code:
       --fcc                    Launch through Free Claude Code (auto-starts fcc-server)
@@ -599,9 +600,22 @@ REFRESH
 }
 
 refresh_fcc_models() {
-  local mode="$1"
+  local mode="$1" started=0 status=0
   require_image
   mkdir -p "$FCC_DIR"
+
+  # The test talks to the proxy over HTTP: start the managed fcc-server when
+  # nothing answers on the port yet. A proxy that is already running is used
+  # as it is and left alone.
+  if ! fcc_server_running; then
+    echo "==> The Free Claude Code proxy is not running, starting it"
+    if ! start_fcc_server; then
+      echo "ERROR: could not start the Free Claude Code proxy." >&2
+      exit 1
+    fi
+    started=1
+  fi
+
   write_fcc_refresh_script
   echo "==> Testing the models of the local Free Claude Code proxy ($mode)"
   podman run --rm --network=host --userns=keep-id \
@@ -612,7 +626,31 @@ refresh_fcc_models() {
     -e "FCC_MAX_FALLBACKS=$FCC_MAX_FALLBACKS" \
     -v "$FCC_DIR:/fcc:z" \
     --entrypoint /bin/bash \
-    "$JAIL_IMAGE" "/fcc/.refresh-models.sh" "$mode"
+    "$JAIL_IMAGE" "/fcc/.refresh-models.sh" "$mode" || status=$?
+
+  if [[ $status -ne 0 ]]; then
+    # Leave the machine as it was found: the server existed only for the test.
+    if [[ $started -eq 1 ]]; then
+      echo "[opencode-jail] Stopping the fcc-server that was started for the test"
+      stop_fcc_container >/dev/null 2>&1 || true
+    fi
+    return "$status"
+  fi
+
+  if [[ $started -eq 1 ]]; then
+    # The proxy reads MODEL_FALLBACKS when it starts, so the server started
+    # for the test is restarted to make the new list take effect.
+    echo "==> Applying the new fallback list to the proxy"
+    if ! restart_fcc_server; then
+      echo "ERROR: the new MODEL_FALLBACKS is written, but the proxy still runs the old one." >&2
+      echo "       Run: opencode-jail --fcc-restart" >&2
+      return 1
+    fi
+  else
+    echo "[opencode-jail] The proxy was already running and keeps its old list in memory."
+    echo "[opencode-jail] Apply the new one with: opencode-jail --fcc-restart"
+  fi
+  return 0
 }
 
 # --- the Free Claude Code proxy -----------------------------------------------
