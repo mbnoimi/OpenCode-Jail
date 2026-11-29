@@ -14,6 +14,7 @@ branch and holds the Podman architecture.
 |---------|------|
 | `curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-installer.sh \| bash` | **installs**, takes no argument: checks Podman + git, writes the state, writes the Containerfile, writes the launcher, builds the image if missing, fetches the agents if missing. Any argument → `ERROR:`. |
 | `opencode-jail` | **operates**: every flag lives here. |
+| `curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-uninstaller.sh \| bash` | **uninstalls**: removes containers, image, launcher; optionally removes state with `--delete-data`. |
 
 Host dependencies: **Podman** and **git**. No host OpenCode, no npm package,
 no system packages, no sudo.
@@ -81,11 +82,11 @@ only the plugin list and the compaction switch. The container is the boundary.
 Nothing else on the host is touched: no `~/.config/opencode`, no `~/.bashrc`,
 no system packages.
 
-There is **no uninstaller**: the removal is manual and documented in the
-README (*Uninstall*) — the launcher `~/.local/bin/opencode-jail`, the state
-`~/.config/opencode-jail`, the image `opencode-jail:latest` and the
-container `opencode-jail-fcc-admin`. The jail creates no named volume; every
-mount is a bind mount of a directory in the state.
+Removal is handled by the uninstaller script (`opencode-jail-uninstaller.sh`):
+it stops and removes all containers, removes the image, removes the launcher,
+and optionally removes the state directory with `--delete-data`. Manual
+removal is still possible — see the README (*Uninstall*). The jail creates no
+named volume; every mount is a bind mount of a directory in the state.
 
 ### Image
 
@@ -153,15 +154,16 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
 
 ## Testing rules (mandatory)
 
-1. **Never execute `opencode-jail-installer.sh`** — not locally, not over
+1. **Never execute `opencode-jail-installer.sh` or `opencode-jail-uninstaller.sh`** — not locally, not over
    SSH, not via `nohup`, not through a subagent, not with
-   `bash opencode-jail-installer.sh`. Same for everything it does on the
+   `bash opencode-jail-installer.sh`. Same for everything they do on the
    host: the launcher it writes, `podman build` / `podman run` of the jail
-   image, any write into `~/.config/opencode-jail/`. **The user runs it by
+   image, any write into `~/.config/opencode-jail/`. **The user runs them by
    hand after each change** and reports what happened.
-2. **Static checks only:** `bash -n opencode-jail-installer.sh` (parse only),
-   `shellcheck opencode-jail-installer.sh` when installed, and reading the
-   generated `Containerfile` and launcher (both heredocs in the script)
+2. **Static checks only:** `bash -n opencode-jail-installer.sh` and
+   `bash -n opencode-jail-uninstaller.sh` (parse only),
+   `shellcheck` when installed, and reading the
+   generated `Containerfile` and launcher (both heredocs in the installer)
    against the tables above. Extracting a heredoc to a file and running
    `bash -n` on it is fine — do not run it.
 3. **No verification by proxy:** no simulated `podman` commands, no package
