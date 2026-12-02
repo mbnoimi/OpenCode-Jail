@@ -12,7 +12,7 @@ branch and holds the Podman architecture.
 
 | Command | Role |
 |---------|------|
-| `curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-installer.sh \| bash` | **installs**, takes no argument: checks Podman + git, writes the state, writes the Containerfile, writes the launcher, builds the image if missing, fetches the agents if missing. Any argument → `ERROR:`. |
+| `curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-installer.sh \| bash` | **installs**: checks Podman + git, writes the state, writes the Containerfile, writes the launcher, builds the image if missing (normal by default, full with `--full`), fetches the agents if missing. |
 | `opencode-jail` | **operates**: every flag lives here. |
 | `curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-uninstaller.sh \| bash` | **uninstalls**: removes containers, image, launcher; optionally removes state with `--delete-data`. |
 
@@ -46,6 +46,8 @@ only the plugin list and the compaction switch. The container is the boundary.
 | `~/.config/opencode-jail/npm` | `/home/node/.npm` | read/write |
 | `~/.config/opencode-jail/playwright` | `/home/node/.cache/ms-playwright` | read/write |
 | `~/.config/opencode-jail/fcc` | `/home/node/.fcc` | read/write |
+| `~/.config/opencode-jail/magic-context.jsonc` | `/home/node/.config/cortexkit/magic-context.jsonc` | read/write |
+| `~/.config/opencode-jail/cortexkit` | `/home/node/.local/share/cortexkit` | read/write |
 | `~/.config/opencode-jail/gitconfig` | `/home/node/.gitconfig` | read-only |
 
 ### Guards
@@ -77,6 +79,8 @@ only the plugin list and the compaction switch. The container is the boundary.
 | `~/.config/opencode-jail/fcc/fcc-models.txt` | models that answered the last random test |
 | `~/.config/opencode-jail/fcc/fcc-all-models.txt` | models that answered the last full test (all providers, random order, shows provider count) |
 | `~/.config/opencode-jail/fcc/.refresh-models.sh` | the model test — it runs inside the image |
+| `~/.config/opencode-jail/magic-context.jsonc` | Magic Context user config, seeded once and never overwritten |
+| `~/.config/opencode-jail/cortexkit/` | Magic Context shared store (`magic-context/context.db`) |
 | `~/.config/opencode-jail/gitconfig` | git identity, mounted read-only |
 
 Nothing else on the host is touched: no `~/.config/opencode`, no `~/.bashrc`,
@@ -90,16 +94,67 @@ named volume; every mount is a bind mount of a directory in the state.
 
 ### Image
 
-`FROM node:22-bookworm`, `node` remapped to the host UID/GID (`HOST_UID` /
-`HOST_GID` build args). Ships `ca-certificates`, `curl`, `git`, `jq`,
-`python3`, `unzip`, `findutils`; OpenCode 2 (`https://opencode.ai/v2/install`,
-`OPENCODE_DISABLE_AUTOUPDATE=1`); `uv` (`https://astral.sh/uv/install.sh`)
-and Free Claude Code (`uv tool install free-claude-code`).
+`FROM node:lts-bookworm` (Node LTS), `node` remapped to the host UID/GID
+(`HOST_UID` / `HOST_GID` build args), with a `JAIL_FULL` build arg that selects
+the flavor:
+
+- **normal** (`JAIL_FULL=0`, the default, built by plain `--update`):
+  `ca-certificates`, `curl`, `git`, `jq`, `python3` (`python3-dev`,
+  `python3-venv`), `unzip`, `zip`, `findutils`, `xz-utils`; OpenCode 2
+  (`https://opencode.ai/v2/install`, `OPENCODE_DISABLE_AUTOUPDATE=1`); `uv`
+  (`https://astral.sh/uv/install.sh`) and Free Claude Code
+  (`uv tool install free-claude-code`).
+- **full** (`JAIL_FULL=1`, built by `--update --full`): the normal image plus
+  OpenJDK 17 (headless), Chromium, `libusb-1.0-0`, `fonts-liberation`,
+  `libglu1-mesa`, the native toolchain for Go/cgo and Flutter's Linux desktop
+  target (`build-essential`, `clang`, `cmake`, `ninja-build`, `pkg-config`,
+  `libgtk-3-dev`, `liblzma-dev`, `libstdc++-12-dev`), and the toolchains
+  below.
+
+Toolchains, all on `PATH` in the full image:
+
+| Tool | Version | Source |
+|------|---------|--------|
+| Go | latest stable at build time | `https://go.dev/VERSION?m=text`, `https://go.dev/dl/` |
+| Flutter / Dart | current stable channel | `https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json` |
+| Android SDK | pinned command-line tools 19.0, the platform Flutter's stable pins as `compileSdk` (read from the SDK), the newest stable build-tools for that platform (read from the repository XML) | `https://dl.google.com/android/repository/repository2-3.xml`, `sdkmanager` |
+
+The command-line tools are pinned to 19.0
+(`commandlinetools-linux-13114758_latest.zip`) on purpose: the repository
+also lists a newer archive whose `sdkmanager` exits with status 1 in this
+image. The build-tools version is parsed from the repository XML instead of
+`sdkmanager --list`, whose output format changes between releases.
+
+The Android SDK lives in `/opt/android-sdk`; `ANDROID_HOME` and
+`ANDROID_SDK_ROOT` point at it, `CHROME_EXECUTABLE` at `/usr/bin/chromium` and
+`JAVA_HOME` at `/usr/lib/jvm/default-java` (a symlink to the installed JDK).
+Go is `/usr/local/go` (`GOROOT`) with its workspace in `/home/node/go`
+(`GOPATH`); Flutter is `/opt/flutter`, with the Dart/engine cache warmed at
+build time. The Flutter release index carries Linux `x64` archives only
+today: on another host architecture the full build fails at the Flutter step
+rather than producing a broken SDK. `--update --full` rebuilds without the
+layer cache, so a rebuild installs the then-current Go and Flutter stable
+releases and the current Android SDK packages.
+
+The launcher records which flavor the current image was built with in
+`~/.config/opencode-jail/image-flavor`. `--update` without `--full` rebuilds
+the normal image; when the recorded flavor was `full` it warns that the
+toolchains are about to be dropped.
 
 Seed `/opt/opencode-jail/seed/opencode.json`:
 `{"plugins":["@cortexkit/opencode-magic-context@latest"],"compaction":{"auto":false}}`
 — the plugin list, and OpenCode's own compaction off so Magic Context owns the
 context.
+
+Magic Context's user config is not in the image: the installer seeds
+`~/.config/opencode-jail/magic-context.jsonc` (only when it is missing, so the
+user's edits survive) and the launcher mounts it at
+`/home/node/.config/cortexkit/magic-context.jsonc`, the path the plugin reads.
+The shared store (`~/.local/share/cortexkit/magic-context/context.db`) lives
+in `~/.config/opencode-jail/cortexkit` so sessions, memories and notes survive
+a container. The seeded file carries only `$schema`: with no
+`historian.opencode.model`, OpenCode inherits the session model for the
+historian and the dreamer, so the plugin works without a provider guess.
 
 Entrypoint `/opt/opencode-jail/init.sh`: ensures the config directory
 exists, copies the seed when there is none, starts `fcc-server` when
@@ -108,16 +163,17 @@ exists, copies the seed when there is none, starts `fcc-server` when
 
 The build is `podman build --pull=always --no-cache`: the install steps are
 `RUN` lines with fixed command lines and OpenCode's auto-update is disabled,
-so a cached build would silently reuse the old OpenCode and FCC. A container
-keeps the image it was created from, so `--update` also recreates a running
-`opencode-jail-fcc-admin`; a running OpenCode session picks up the new image
-when it is started again.
+so a cached build would silently reuse the old OpenCode, FCC and toolchains.
+A container keeps the image it was created from, so `--update` also recreates
+a running `opencode-jail-fcc-admin`; a running OpenCode session picks up the
+new image when it is started again.
 
 ### Flags
 
 | Flag | Effect |
 |------|--------|
-| `--update` | rebuild the image (`--pull=always --no-cache`: new base image, OpenCode, FCC), refresh the Agency Agents, recreate a running managed `fcc-server` |
+| `--update` | rebuild the normal image (`--pull=always --no-cache`: new base image, OpenCode, FCC), refresh the Agency Agents, recreate a running managed `fcc-server` |
+| `--full` | with `--update`, build the full image instead: the normal image plus Go, Flutter/Dart, the Android SDK, OpenJDK 17, Chromium and the native toolchain. Standalone it is an error |
 | `--agents-update` | refresh the Agency Agents only |
 | `--fcc-refresh-models` | start `fcc-server` when nothing answers on port 8082, test `FCC_MODEL_COUNT` (50) random proxy models, keep the working ones in `fcc-models.txt`, rewrite `MODEL_FALLBACKS` in `fcc/.env` |
 | `--fcc-refresh-all-models` | the same for all models from all providers in random order (`fcc-all-models.txt`; limit via `FCC_ALL_MODEL_COUNT`) |
@@ -145,6 +201,16 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
 - `~/.gitconfig` is readable (usually a name and an e-mail) and read-only
   inside.
 - The image is an artifact you trust; the build downloads its content.
+- The full image is large: the JDK, Chromium, the Android SDK and the warmed
+  Flutter cache are all in it, and every rebuild downloads them again. The
+  normal image is much smaller; `--update --full` is the only way to get the
+  toolchains.
+- Flutter's Linux SDK is published for x86_64 only; the full image build fails
+  at the Flutter step on another host architecture. Go and Node themselves are
+  multi-architecture.
+- The jail state now also holds the Magic Context config and store, so the
+  agent can read and rewrite the user's Magic Context notes and memories —
+  same reachability as the rest of the state, documented in the README.
 - Your host OpenCode is never used — the jail runs the one from the image.
 - The UID/GID is baked into the image: after a UID change, `opencode-jail --update`.
 - The launcher needs a terminal (`-it`). Headless:
@@ -197,17 +263,27 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
   An embedded copy cannot be refreshed without a rebuild.
 - **The agent install must not be empty** — `--agents-update` fails when the
   conversion produces no agent file.
+- **The image flavor is explicit** — plain `--update` builds the normal image;
+  only `--update --full` adds Go, Flutter/Dart and the Android SDK. The
+  launcher records the built flavor in `image-flavor` and warns before a
+  rebuild that would drop the toolchains. `--full` without `--update` is an
+  error, never a silent launch option.
 - **`--update` really updates** — the build pulls the base image and bypasses
-  the layer cache (`--pull=always --no-cache`). A cached
-  `RUN curl … | bash` must never pass for a new OpenCode or FCC, and a
+  the layer cache (`--pull=always --no-cache`). A cached download step
+  must never pass for a new OpenCode or FCC, a full rebuild
+  re-downloads the current Go, Flutter and Android SDK packages, and a
   running managed `fcc-server` is recreated so the proxy does not keep the
   old image.
 - **A restart must never report a false success** — `--fcc-restart` proves
   a new instance id took the port and errors out when it did not. Same for
   every step that claims something is running.
-- **Provenance is explicit** — the build pulls `node:22-bookworm`,
-  `https://opencode.ai/v2/install`, `https://astral.sh/uv/install.sh` and
-  `free-claude-code` from PyPI; the host pulls
+- **Provenance is explicit** — the build pulls `node:lts-bookworm`,
+  `https://opencode.ai/v2/install`, `https://astral.sh/uv/install.sh`,
+  `free-claude-code` from PyPI, Go from `https://go.dev/dl/`, the current
+  Flutter stable from
+  `https://storage.googleapis.com/flutter_infra_release/releases/`, and the
+  pinned Android command-line tools plus the SDK packages from
+  `https://dl.google.com/android/repository/`; the host pulls
   `msitarzewski/agency-agents` from GitHub; the installer itself is
   distributed from
   `https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode-jail-installer.sh`.
