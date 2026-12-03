@@ -87,8 +87,13 @@ The first command updates the launcher, the second rebuilds the image and
 refreshes the Agency Agents. The rebuild pulls the base image again and
 ignores Podman's build cache (OpenCode and Free Claude Code are installed by
 fixed `RUN` steps, so a cached build would keep the old versions), and a
-running `fcc-server` is recreated on the new image. A running OpenCode session
-keeps its image until you start it again.
+running `fcc-server` is recreated on the new image. The old image is then
+deleted: any container still using it (the old proxy, a session left open) is
+force-stopped and removed first — automatically, without asking. So an
+`--update` ends a session that is still open; start it again on the new image.
+
+A session is temporary: it stops when its terminal closes or the launcher
+dies, and a leftover from a crash is removed on the next run.
 
 A plain `--update` rebuilds the **normal** image. If you built the full image,
 run `opencode-jail --update --full` to keep the toolchains; the launcher warns
@@ -222,6 +227,10 @@ one the agent may write to.
   image.
 - The launcher needs a terminal. Headless:
   `script -qec 'opencode-jail ~/code/my-app' /dev/null`.
+- A session is temporary: it stops when its terminal closes or the launcher
+  dies; one that survived a crash is removed on the next run. `--update` (and
+  every other run) force-stops a container that still uses an image it is
+  deleting, so close a session you want to keep running before updating.
 
 ## Troubleshooting
 
@@ -248,7 +257,8 @@ curl -fsSL https://raw.githubusercontent.com/mbnoimi/OpenCode-Jail/main/opencode
 ```
 
 This stops/removes the managed `fcc-server` container (`opencode-jail-fcc-admin`),
-any running jail sessions, the image (`opencode-jail:latest`), and the launcher
+every jail session (running or stopped), every jail image (the current tag and
+the older images left on the disk by updates), and the launcher
 (`~/.local/bin/opencode-jail`). The state directory (`~/.config/opencode-jail`)
 is **kept** by default (sessions, credentials, agents, FCC config).
 
@@ -274,15 +284,20 @@ If you prefer the manual steps:
 
 ```bash
 podman rm -f opencode-jail-fcc-admin                    # the managed proxy container
-podman ps -a --filter ancestor=opencode-jail:latest     # a session still running?
+podman ps -a --filter label=io.opencode-jail.role=session   # a session left behind?
 podman rm -f <name>                                     # remove it
 ```
 
-**2. Remove the image**
+**2. Remove the images**
 
 ```bash
-podman rmi opencode-jail:latest
+podman images --filter label=io.opencode-jail.image=true   # the current and the old ones
+podman image rm -f <id> [<id> ...]
 ```
+
+An untagged `<none>` image whose entrypoint is `/opt/opencode-jail/init.sh` is
+a jail image too — a leftover from a build made before the labels existed.
+`podman image rm -f` on any jail image also deletes its dangling parents.
 
 **3. Remove the launcher and the state**
 
@@ -314,7 +329,7 @@ podman system prune
 This removes the unused images, the stopped containers, the unused networks
 and the build cache — of the **whole machine**, not only of the jail. Use it
 only when you know that nothing else of yours is running. The jail's own
-image and container are already gone by then.
+images and containers are already gone by then.
 
 If you built the image under a different name (`OPENCODE_JAIL_IMAGE`), use
 that name in the commands above.
@@ -373,6 +388,7 @@ that name in the commands above.
 - curl — <https://curl.se/>
 - ca-certificates — <https://packages.ubuntu.com/ca-certificates>
 - GNU findutils — <https://www.gnu.org/software/findutils/>
+- util-linux (`flock`) — <https://github.com/util-linux/util-linux>
 - Info-ZIP unzip — <https://packages.debian.org/bookworm/unzip> and
   <https://sourceforge.net/projects/infozip/>
 - xdg-utils (`xdg-open`) — <https://www.freedesktop.org/wiki/Software/xdg-utils/>

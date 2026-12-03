@@ -145,7 +145,7 @@ RUN groupmod -g "$HOST_GID" --non-unique node \
 # model test need them.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq unzip zip findutils xz-utils \
+      ca-certificates curl git jq unzip zip findutils xz-utils util-linux \
       python3 python3-dev python3-venv \
  && rm -rf /var/lib/apt/lists/*
 
@@ -325,7 +325,41 @@ RUN printf '%s\n' \
       '    fi' \
       '  fi' \
       'fi' \
-      'exec "${OPENCODE_BIN:-/home/node/.opencode/bin/opencode}" "$@"' \
+      '# OpenCode runs as a child so that this script (pid 1) can end the' \
+      '# session when the launcher is gone: a process inside its own pid' \
+      '# namespace cannot SIGKILL pid 1, it can kill a child. fd 3 keeps the' \
+      '# terminal as stdin: a non-interactive shell gives a background job' \
+      '# /dev/null instead.' \
+      'exec 3<&0' \
+      '"${OPENCODE_BIN:-/home/node/.opencode/bin/opencode}" "$@" <&3 &' \
+      'SESSION_PID=$!' \
+      'if [ -n "${JAIL_SESSION_LOCK:-}" ] && command -v flock >/dev/null 2>&1; then' \
+      '  (' \
+      '    gone=0' \
+      '    while :; do' \
+      '      sleep 2' \
+      '      if [ ! -e "$JAIL_SESSION_LOCK" ]; then' \
+      '        kill -TERM "$SESSION_PID" 2>/dev/null || true' \
+      '        exit 0' \
+      '      fi' \
+      '      if flock -n "$JAIL_SESSION_LOCK" true 2>/dev/null; then' \
+      '        gone=$((gone + 1))' \
+      '        if [ "$gone" -ge 3 ]; then' \
+      '          echo "[opencode-jail] The launcher is gone; stopping the session." >&2' \
+      '          kill -TERM "$SESSION_PID" 2>/dev/null || true' \
+      '          sleep 2' \
+      '          kill -KILL "$SESSION_PID" 2>/dev/null || true' \
+      '          exit 0' \
+      '        fi' \
+      '      else' \
+      '        gone=0' \
+      '      fi' \
+      '    done' \
+      '  ) &' \
+      'fi' \
+      'status=0' \
+      'wait "$SESSION_PID" || status=$?' \
+      'exit "$status"' \
       > /opt/opencode-jail/init.sh \
  && chmod +x /opt/opencode-jail/init.sh
 
@@ -390,6 +424,13 @@ CORTEXKIT_DIR="$JAIL_HOME/cortexkit"
 # `--update` rebuilds the normal image, `--update --full` the full one.
 IMAGE_FLAVOR_FILE="$JAIL_HOME/image-flavor"
 
+# Labels that mark an image or container as belonging to the jail. They let
+# the launcher find every historical image and every session container, even
+# after the tag moved to a new build.
+IMAGE_LABEL="io.opencode-jail.image=true"
+SESSION_LABEL="io.opencode-jail.role=session"
+SESSION_DIR="$JAIL_HOME/sessions"
+
 usage() {
   cat <<EOF
 opencode-jail — launch OpenCode 2 in a sandboxed Podman container
@@ -441,6 +482,13 @@ FCC workflow:
   4. opencode-jail --fcc <workspace>     Use the updated config
 
 FCC admin UI: $ADMIN_URL
+
+Lifecycle:
+  A session container is temporary: it stops when this terminal closes or the
+  launcher dies. A leftover from a crash is removed on the next run.
+  Every invocation deletes the older jail images. A container that still uses
+  one (the old fcc-server, an old session) is force-stopped and removed
+  first — automatically, without asking.
 EOF
   exit "${1:-0}"
 }
@@ -469,6 +517,7 @@ seed_magic_context() {
 
 ensure_state() {
   mkdir -p "$JAIL_HOME"/{opencode,share,state,cache,npm,playwright,fcc,cortexkit}
+  mkdir -p "$SESSION_DIR"
   [[ -f "$FCC_ENV_FILE" ]] || printf 'FCC_OPEN_BROWSER=false\n' > "$FCC_ENV_FILE"
   seed_magic_context
   [[ -f "$JAIL_HOME/gitconfig" ]] || : > "$JAIL_HOME/gitconfig"
@@ -481,6 +530,218 @@ require_image() {
   }
 }
 
+# --- image and container cleanup ----------------------------------------------
+# Every image built by this launcher is labelled, so a historical image can be
+# found after the tag has moved to a new build. A container keeps the image it
+# was created from: the managed fcc-server and a running session both pin the
+# previous image. Deleting an image Podman still considers in use fails with
+# "image is in use by a container", and a failure that is ignored leaves a
+# 1 GB image behind on every update. The removal therefore force-stops and
+# removes every container that uses the image first, without a prompt.
+
+# All jail image IDs: the labelled builds and the untagged leftovers of
+# builds made before the label existed (identifiable by the entrypoint).
+jail_image_ids() {
+  local id
+  {
+    podman image ls --filter "label=$IMAGE_LABEL" --format '{{.Id}}' 2>/dev/null | while read -r id; do
+      [[ -n "$id" ]] && printf '%s\n' "${id#sha256:}"
+    done || true
+    podman image ls --filter dangling=true --format '{{.Id}}' 2>/dev/null | while read -r id; do
+      [[ -n "$id" ]] || continue
+      case "$(podman image inspect --format '{{join .Config.Entrypoint " "}}' "$id" 2>/dev/null || true)" in
+        *init.sh*) printf '%s\n' "${id#sha256:}" ;;
+      esac
+    done || true
+  } | sort -u
+}
+
+# Every container (running, stopped or created) that uses the image. Matched on
+# the image ID of the container: the `ancestor` filter only takes an image
+# name, and an older jail image has none any more.
+containers_using_image() {
+  local want="${1#sha256:}" cid cimage cname
+  [[ ${#want} -ge 12 ]] || return 0
+  while IFS='|' read -r cid cimage cname; do
+    [[ -n "$cid" ]] || continue
+    cimage="${cimage#sha256:}"
+    [[ ${#cimage} -ge 12 ]] || continue
+    if [[ "$cimage" == "$want" || "$cimage" == "$want"* || "$want" == "$cimage"* ]]; then
+      printf '%s %s\n' "$cid" "$cname"
+    fi
+  done < <(podman ps -a --format '{{.ID}}|{{.ImageID}}|{{.Names}}' 2>/dev/null || true)
+}
+
+# Force-stop and remove every container that uses the image, then remove the
+# image. Returns non-zero when the image is still there, so the caller can
+# report it instead of claiming a success.
+remove_image_force() {
+  local image_id="$1" id name tags tag extra=""
+  [[ -n "$image_id" ]] || return 0
+
+  # A tag the user created on purpose is a backup, not a leftover: keep the
+  # image and say so instead of deleting their tag with it.
+  tags="$(podman image inspect --format '{{range .RepoTags}}{{.}} {{end}}' "$image_id" 2>/dev/null || true)"
+  for tag in $tags; do
+    [[ "$tag" == "<none>:<none>" || "$tag" == "$JAIL_IMAGE" ]] && continue
+    extra="$tag"
+    break
+  done
+  if [[ -n "$extra" ]]; then
+    echo "WARNING: the image $image_id also carries the tag $extra; keeping it." >&2
+    return 1
+  fi
+
+  while read -r id name; do
+    [[ -n "$id" ]] || continue
+    echo "    -> force-removing the container $name ($id): it uses the image"
+    podman rm -f -t 2 "$id" >/dev/null 2>&1 || true
+  done < <(containers_using_image "$image_id")
+
+  if podman image rm -f "$image_id" >/dev/null 2>&1; then
+    echo "    -> image $image_id removed"
+    return 0
+  fi
+
+  echo "WARNING: the image $image_id could not be removed." >&2
+  if [[ -n "$(containers_using_image "$image_id")" ]]; then
+    echo "         Containers still using it:" >&2
+    containers_using_image "$image_id" | sed 's/^/           /' >&2
+  fi
+  return 1
+}
+
+# Remove every jail image except the one the tag points at now. Called after
+# the managed containers have been recreated and on every other invocation,
+# so an image that a session kept alive is collected once the session is gone.
+cleanup_old_images() {
+  local current_id ref resolved
+  current_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
+  current_id="${current_id#sha256:}"
+  [[ -n "$current_id" ]] || return 0
+
+  while read -r ref; do
+    [[ -n "$ref" ]] || continue
+    # Resolve the candidate through inspect: the listing may return a short
+    # form. The current image must never be touched.
+    resolved="$(podman image inspect --format '{{.ID}}' "$ref" 2>/dev/null || true)"
+    resolved="${resolved#sha256:}"
+    [[ -n "$resolved" ]] || continue
+    [[ "$resolved" == "$current_id" ]] && continue
+    echo "==> Removing the old jail image $resolved"
+    remove_image_force "$resolved" || true
+  done < <(jail_image_ids)
+  return 0
+}
+
+# --- session lifetime ---------------------------------------------------------
+# A session container is a temporary container: it must die with the terminal
+# that started it. `podman run` alone does not guarantee that — a closed
+# terminal, a killed client or a crash leaves the container running. The
+# launcher therefore holds a lock on a per-session file for as long as it
+# lives. The file is mounted into the container; init.sh watches it and stops
+# the container when the lock can be taken, which can only happen once the
+# launcher is gone.
+
+session_lock_new() {
+  mkdir -p "$SESSION_DIR"
+  SESSION_LOCK="$(mktemp "$SESSION_DIR/session.XXXXXX.lock")"
+  : > "$SESSION_LOCK"
+}
+
+# Hold the lock (fd 9) while this launcher lives: the holder exits when the
+# launcher process is gone, which releases the lock for the container to see.
+acquire_session_lock() {
+  local launcher_pid=$$
+  (
+    exec 9>"$SESSION_LOCK"
+    flock -x 9
+    while kill -0 "$launcher_pid" 2>/dev/null; do
+      sleep 1
+    done
+  ) &
+  SESSION_LOCK_HOLDER=$!
+}
+
+# Stop the container and release the lock on exit and on a signal. The
+# in-container watchdog covers the cases where this never runs (SIGKILL of the
+# launcher, terminal closed under the client).
+session_cleanup() {
+  local cid="${SESSION_CID:-}"
+  if [[ -z "$cid" && -n "${SESSION_CID_FILE:-}" && -f "$SESSION_CID_FILE" ]]; then
+    cid="$(<"$SESSION_CID_FILE")"
+  fi
+  if [[ -n "$cid" ]]; then
+    podman rm -f -t 2 "$cid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${SESSION_LOCK_HOLDER:-}" ]]; then
+    kill "$SESSION_LOCK_HOLDER" 2>/dev/null || true
+    wait "$SESSION_LOCK_HOLDER" 2>/dev/null || true
+  fi
+  [[ -n "${SESSION_CID_FILE:-}" ]] && rm -f "$SESSION_CID_FILE"
+  [[ -n "${SESSION_LOCK:-}" ]] && rm -f "$SESSION_LOCK"
+  return 0
+}
+
+# Remove session containers that no launcher owns any more: stopped ones and
+# ones whose launcher process is gone. They would otherwise keep their (old)
+# image pinned and the port 8082 held. The owner is the launcher pid stamped on
+# the container; the lock is the weaker signal used by the in-container
+# watchdog. A running container with neither mark comes from an older launcher
+# and is left alone: a session that may still be in use is never killed on a
+# guess — an `--update` force-removes it with its image.
+reap_orphaned_sessions() {
+  local id name lock owner state alive stem keep=" "
+  while read -r id name; do
+    [[ -n "$id" ]] || continue
+    state="$(podman inspect --format '{{.State.Status}}' "$id" 2>/dev/null || true)"
+    owner="$(podman inspect --format '{{index .Config.Labels "io.opencode-jail.owner"}}' "$id" 2>/dev/null || true)"
+    lock="$(podman inspect --format '{{index .Config.Labels "io.opencode-jail.lock"}}' "$id" 2>/dev/null || true)"
+    # A missing label renders as "<no value>" on some Podman versions.
+    [[ "$owner" =~ ^[0-9]+$ ]] || owner=""
+    [[ "$lock" == /* ]] || lock=""
+    alive=1
+    if [[ -n "$owner" ]]; then
+      kill -0 "$owner" 2>/dev/null && alive=1 || alive=0
+    elif [[ -n "$lock" ]]; then
+      # The lock file exists only while its launcher runs, and the launcher
+      # holds the lock: a missing file or a free lock means it is gone.
+      if [[ -e "$lock" ]] && ! flock -n "$lock" true 2>/dev/null; then
+        alive=1
+      else
+        alive=0
+      fi
+    fi
+    if [[ "$state" != "running" || "$alive" -eq 0 ]]; then
+      echo "==> Removing the leftover session container $name ($id)"
+      podman rm -f -t 2 "$id" >/dev/null 2>&1 || true
+      if [[ -n "$lock" && "$lock" == "$SESSION_DIR"/* ]]; then
+        rm -f "$lock"
+      fi
+    elif [[ -n "$lock" ]]; then
+      stem="${lock##*/}"
+      keep+="${stem%.lock} "
+    fi
+  done < <(jail_containers)
+
+  # The state files of sessions that no longer exist (a container that ended
+  # on its own leaves them behind). Only old ones: a lock is created a moment
+  # before its container, and a concurrent launcher must not delete it.
+  local f
+  while IFS= read -r f; do
+    [[ -e "$f" ]] || continue
+    stem="${f##*/}"
+    stem="${stem%.lock}"
+    stem="${stem%.cid}"
+    case "$keep" in
+      *" $stem "*) continue ;;
+    esac
+    rm -f "$f"
+  done < <(find "$SESSION_DIR" -maxdepth 1 -type f \
+             \( -name '*.lock' -o -name '*.cid' \) -mmin +60 2>/dev/null || true)
+  return 0
+}
+
 # --- the image ----------------------------------------------------------------
 # The image definition lives in the jail state; the installer writes it.
 #
@@ -491,8 +752,9 @@ require_image() {
 # auto-update is disabled in the image, which makes this build the only
 # update path. `--pull=always` refreshes the base image too; without it Podman
 # only pulls it when it is missing.
-# After a successful build, the previous image (if any) is removed so that
-# only the new image remains. `flavor` is `normal` (OpenCode, uv, FCC) or
+# After a successful build, `cleanup_old_images` removes every older jail image
+# once the managed containers have been recreated; a container that still uses
+# one is force-stopped first. `flavor` is `normal` (OpenCode, uv, FCC) or
 # `full` (plus Go, Flutter/Dart and the Android SDK); the caller passes it
 # from the `--full` flag.
 build_image() {
@@ -517,16 +779,12 @@ build_image() {
     echo "    Use 'opencode-jail --update --full' to keep Go, Flutter and the Android SDK."
   fi
 
-  # Capture the old image ID (if it exists) before building
-  local old_image_id=""
-  if podman image exists "$JAIL_IMAGE" 2>/dev/null; then
-    old_image_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
-  fi
-
   echo "==> Building $JAIL_IMAGE ($flavor image: fresh base image, no build cache)"
   if ! podman build \
     --pull=always \
     --no-cache \
+    --label "$IMAGE_LABEL" \
+    --label "io.opencode-jail.flavor=$flavor" \
     --build-arg "JAIL_FULL=$full_arg" \
     --build-arg "HOST_UID=$(id -u)" \
     --build-arg "HOST_GID=$(id -g)" \
@@ -537,11 +795,10 @@ build_image() {
     exit 1
   fi
 
-  local created new_image_id
+  local created
   if created="$(podman image inspect --format '{{.Created}}' "$JAIL_IMAGE" 2>/dev/null)"; then
     echo "    -> image created: $created"
   fi
-  new_image_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
 
   # Record the flavor only after a successful build, so a failed build cannot
   # claim a toolchain the image does not have.
@@ -549,11 +806,10 @@ build_image() {
   printf '%s\n' "$flavor" > "$flavor_tmp"
   mv "$flavor_tmp" "$IMAGE_FLAVOR_FILE"
 
-  # Remove the old image if it was different from the new one
-  if [[ -n "$old_image_id" && -n "$new_image_id" && "$old_image_id" != "$new_image_id" ]]; then
-    echo "==> Removing old image $old_image_id"
-    podman image rm "$old_image_id" >/dev/null 2>&1 || true
-  fi
+  # The old image is not removed here: a container still holds it (the managed
+  # fcc-server, a running session). cleanup_old_images runs after
+  # refresh_fcc_container and force-removes those containers first, so the
+  # removal can never fail silently and leave a 1 GB image behind.
 
   return 0
 }
@@ -963,19 +1219,31 @@ fcc_container_state() {
   podman inspect --format '{{.State.Status}}' "$ADMIN_CONTAINER" 2>/dev/null || true
 }
 
-# The jail sessions (a running OpenCode in a container of the jail image).
-# Such a session can run its own fcc-server and hold the port with a server
-# that still runs the old configuration. They are recognised by the entry
-# point of the image, the admin container uses /bin/bash instead.
-jail_sessions() {
+# Every session container — running or stopped, labelled by this version or
+# recognised by the jail entrypoint when it was started by an older launcher
+# (the admin container uses /bin/bash as its entrypoint).
+jail_containers() {
   local id name entrypoint
-  while read -r id name; do
+  {
+    podman ps -a --filter "label=$SESSION_LABEL" --format '{{.ID}} {{.Names}}' 2>/dev/null || true
+    podman ps -a --format '{{.ID}} {{.Names}}' 2>/dev/null || true
+  } | sort -u | while read -r id name; do
     [[ -n "$id" ]] || continue
     entrypoint="$(podman inspect --format '{{join .Config.Entrypoint " "}}' "$id" 2>/dev/null || true)"
     case "$entrypoint" in
       *init.sh*) printf '%s %s\n' "$id" "$name" ;;
     esac
-  done < <(podman ps --filter "ancestor=$JAIL_IMAGE" --format '{{.ID}} {{.Names}}' 2>/dev/null)
+  done
+}
+
+# The jail sessions that are running: a session can run its own fcc-server and
+# hold the port with a server that still runs the old configuration.
+jail_sessions() {
+  local id name state
+  while read -r id name; do
+    state="$(podman inspect --format '{{.State.Status}}' "$id" 2>/dev/null || true)"
+    [[ "$state" == "running" ]] && printf '%s %s\n' "$id" "$name"
+  done < <(jail_containers)
 }
 
 # Wait until nothing answers on the port any more.
@@ -1080,11 +1348,21 @@ restart_fcc_server() {
 
 # A container keeps the image it was created from, even after the tag points
 # at a new build. After `--update` the managed fcc-server is therefore
-# recreated, so the proxy really runs the new Free Claude Code. A running
-# OpenCode session is left alone: a TUI cannot be moved to a new image, it
-# picks it up the next time it is started.
+# recreated, so the proxy really runs the new Free Claude Code. A session that
+# still runs the old image is left to cleanup_old_images, which force-stops it
+# so the image can be deleted.
 refresh_fcc_container() {
-  if fcc_container_exists && fcc_container_running; then
+  if fcc_container_exists; then
+    if ! fcc_container_running; then
+      # A stopped container cannot be moved to the new image and keeps it
+      # pinned; remove it. It stays stopped, exactly as the user left it.
+      echo "==> Removing the stopped container $ADMIN_CONTAINER (it pins the old image)"
+      if ! stop_fcc_container; then
+        echo "ERROR: the container $ADMIN_CONTAINER could not be removed; it keeps the old image." >&2
+        return 1
+      fi
+      return 0
+    fi
     echo "==> Recreating $ADMIN_CONTAINER on the new image"
     if ! stop_fcc_container; then
       echo "ERROR: the container $ADMIN_CONTAINER could not be stopped; it keeps the old image." >&2
@@ -1145,6 +1423,12 @@ fi
 
 ensure_state
 
+# Leftovers from a closed terminal or a killed launcher: they pin an image and
+# hold port 8082. Remove them, then collect every image the tag no longer
+# points at (force-stopping whatever container still uses it).
+reap_orphaned_sessions
+cleanup_old_images
+
 # --- --update: rebuild the image and refresh the agents ----------------------
 if [[ $UPDATE -eq 1 ]]; then
   if [[ $FULL -eq 1 ]]; then
@@ -1153,7 +1437,14 @@ if [[ $UPDATE -eq 1 ]]; then
     build_image normal
   fi
   update_agents
-  refresh_fcc_container
+  refresh_status=0
+  refresh_fcc_container || refresh_status=$?
+  # The old image is free only after every container that used it is gone.
+  # This force-stops a session that still runs the previous image.
+  cleanup_old_images
+  if [[ $refresh_status -ne 0 ]]; then
+    exit "$refresh_status"
+  fi
 fi
 
 # --- --agents-update: refresh the Agency Agents only -------------------------
@@ -1211,6 +1502,8 @@ if [[ $FCC_RESTART -eq 1 ]]; then
   if ! restart_fcc_server; then
     exit 1
   fi
+  # The old container and its image are gone from the port: collect them.
+  cleanup_old_images
   echo "[opencode-jail] Config applied. If opencode is already running, restart it too."
   exit 0
 fi
@@ -1237,12 +1530,47 @@ else
   EXTRA_ENV=(-e "OPENCODE_CONFIG_CONTENT={}")
 fi
 
-exec podman run --rm -it \
+# A session is temporary: it must not survive the terminal that started it.
+# The lock file is mounted into the container; init.sh stops the container as
+# soon as the lock is free, i.e. when this launcher is gone — a closed
+# terminal, a killed client, a crash.
+SESSION_LOCK=""
+SESSION_LOCK_HOLDER=""
+SESSION_CID_FILE=""
+SESSION_CID=""
+SESSION_ARGS=()
+if command -v flock >/dev/null 2>&1; then
+  session_lock_new
+  acquire_session_lock
+  SESSION_ARGS=(
+    --label "io.opencode-jail.lock=$SESSION_LOCK"
+    -e "JAIL_SESSION_LOCK=/run/opencode-jail/$(basename "$SESSION_LOCK")"
+    -v "$SESSION_DIR:/run/opencode-jail:z"
+  )
+else
+  echo "WARNING: flock is not available; a closed terminal may leave the session running." >&2
+fi
+SESSION_NAME="opencode-jail-$(date +%Y%m%d-%H%M%S)-$$"
+SESSION_CID_FILE="$SESSION_DIR/$(basename "${SESSION_LOCK:-session.$$.lock}" .lock).cid"
+# A clean exit removes the container at once. Any other death (SIGKILL, a
+# closed terminal, a crash) is covered by the lock: the container stops itself
+# within a few seconds and the next run reaps what is left.
+trap session_cleanup EXIT
+
+# fd 3 keeps the terminal as stdin: bash gives a background job /dev/null.
+exec 3<&0
+
+podman run --rm -it \
+  --name "$SESSION_NAME" \
+  --cidfile "$SESSION_CID_FILE" \
+  --label "$SESSION_LABEL" \
+  --label "io.opencode-jail.owner=$$" \
   --network=host \
   --userns=keep-id \
   "${EXTRA_ENV[@]}" \
   -e "OPENCODE_BIN=$OPENCODE_BIN" \
   -e "JAIL_START_FCC_SERVER=$START_FCC" \
+  "${SESSION_ARGS[@]}" \
   -v "$WORKSPACE:/workspace:z" \
   -v "$JAIL_HOME/opencode:/home/node/.config/opencode:z" \
   -v "$JAIL_HOME/share:/home/node/.local/share/opencode:z" \
@@ -1255,7 +1583,17 @@ exec podman run --rm -it \
   -v "$CORTEXKIT_DIR:/home/node/.local/share/cortexkit:z" \
   -v "$JAIL_HOME/gitconfig:/home/node/.gitconfig:ro,z" \
   -w /workspace \
-  "$JAIL_IMAGE" "$@"
+  "$JAIL_IMAGE" "$@" <&3 &
+PODMAN_PID=$!
+
+# Wait in the foreground so that a signal (Ctrl-C, a closed terminal) runs the
+# cleanup immediately instead of after the client has finished on its own.
+status=0
+while :; do
+  wait "$PODMAN_PID" || status=$?
+  kill -0 "$PODMAN_PID" 2>/dev/null || break
+done
+exit "$status"
 WRAPPER
   chmod +x "$tmp"
   mv "$tmp" "$WRAPPER_PATH"

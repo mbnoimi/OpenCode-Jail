@@ -15,8 +15,8 @@ set -euo pipefail
 # The uninstaller takes no positional argument. It:
 #   - checks that Podman is available,
 #   - stops and removes the managed fcc-server container (opencode-jail-fcc-admin),
-#   - stops and removes any running jail sessions,
-#   - removes the jail image (opencode-jail:latest),
+#   - stops and removes every jail session container (running or stopped),
+#   - removes every jail image (the current tag and the older builds),
 #   - removes the launcher (~/.local/bin/opencode-jail),
 #   - with --delete-data: also removes the jail state (~/.config/opencode-jail).
 #
@@ -55,8 +55,8 @@ The uninstaller takes no positional argument.
 
 What is removed by default:
   - Container: $ADMIN_CONTAINER (managed fcc-server)
-  - Containers: any running opencode-jail sessions (ancestor of $JAIL_IMAGE)
-  - Image:     $JAIL_IMAGE
+  - Containers: every opencode-jail session (running or stopped)
+  - Images:    $JAIL_IMAGE and every older jail image left on the disk
   - Launcher:  $WRAPPER_PATH
 
 What is removed with --delete-data:
@@ -107,34 +107,99 @@ else
   echo "==> Container $ADMIN_CONTAINER not found"
 fi
 
-# 2. Stop and remove any running jail sessions (containers from the jail image)
-echo "==> Checking for running jail sessions..."
-session_ids=()
+# 2. Collect every jail image: the current tag, the labelled builds and the
+#    untagged leftovers of builds made before the label existed. Removing the
+#    tag alone leaves those images on the disk for good.
+echo "==> Collecting the jail images..."
+image_ids=()
+if podman image exists "$JAIL_IMAGE" >/dev/null 2>&1; then
+  current_id="$(podman image inspect --format '{{.ID}}' "$JAIL_IMAGE" 2>/dev/null || true)"
+  [[ -n "$current_id" ]] && image_ids+=("${current_id#sha256:}")
+fi
 while IFS= read -r id; do
-  [[ -n "$id" ]] && session_ids+=("$id")
-done < <(podman ps --filter "ancestor=$JAIL_IMAGE" --format '{{.ID}}' 2>/dev/null)
+  [[ -n "$id" ]] && image_ids+=("${id#sha256:}")
+done < <(podman image ls --filter "label=io.opencode-jail.image=true" --format '{{.Id}}' 2>/dev/null || true)
+while IFS= read -r id; do
+  [[ -n "$id" ]] || continue
+  case "$(podman image inspect --format '{{join .Config.Entrypoint " "}}' "$id" 2>/dev/null || true)" in
+    *init.sh*) image_ids+=("${id#sha256:}") ;;
+  esac
+done < <(podman image ls --filter dangling=true --format '{{.Id}}' 2>/dev/null || true)
+if [[ ${#image_ids[@]} -gt 0 ]]; then
+  mapfile -t image_ids < <(
+    for id in "${image_ids[@]}"; do
+      [[ -n "$id" ]] || continue
+      podman image inspect --format '{{.ID}}' "$id" 2>/dev/null | sed 's/^sha256://' || true
+    done | sort -u
+  )
+fi
+
+# 3. Stop and remove every session container — running or stopped. A stopped
+#    session still pins its image. A container is a session when it was created
+#    from a jail image, or (older sessions, whose image was already dropped)
+#    when it runs the jail entrypoint and its image was a jail image.
+echo "==> Checking for jail sessions..."
+session_ids=()
+while IFS='|' read -r id cimage cname; do
+  [[ -n "$id" ]] || continue
+  [[ "$cname" == "$ADMIN_CONTAINER" ]] && continue
+  cimage="${cimage#sha256:}"
+  [[ ${#cimage} -ge 12 ]] || continue
+  jail=0
+  for known in "${image_ids[@]}"; do
+    [[ -n "$known" ]] || continue
+    if [[ "$cimage" == "$known" || "$cimage" == "$known"* || "$known" == "$cimage"* ]]; then
+      jail=1
+      break
+    fi
+  done
+  if [[ $jail -eq 0 ]]; then
+    case "$(podman inspect --format '{{join .Config.Entrypoint " "}}' "$id" 2>/dev/null || true)" in
+      *init.sh*)
+        case "$(podman inspect --format '{{.ImageName}}' "$id" 2>/dev/null || true)" in
+          opencode-jail*) jail=1 ;;
+        esac ;;
+    esac
+  fi
+  [[ $jail -eq 1 ]] && session_ids+=("$id|$cname")
+done < <(podman ps -a --format '{{.ID}}|{{.ImageID}}|{{.Names}}' 2>/dev/null || true)
 
 if [[ ${#session_ids[@]} -gt 0 ]]; then
-  echo "    Found ${#session_ids[@]} running session(s)"
-  for id in "${session_ids[@]}"; do
-    name="$(podman inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's|^/||')"
+  echo "    Found ${#session_ids[@]} session container(s)"
+  for entry in "${session_ids[@]}"; do
+    id="${entry%%|*}"
+    name="${entry#*|}"
     echo "==> Stopping and removing jail session: $name ($id)"
     run "podman stop -t 5 '$id' >/dev/null 2>&1 || true"
     run "podman rm -f '$id' >/dev/null 2>&1 || true"
   done
 else
-  echo "    No running jail sessions found"
+  echo "    No jail sessions found"
 fi
 
-# 3. Remove the jail image
-if podman image exists "$JAIL_IMAGE" >/dev/null 2>&1; then
-  echo "==> Removing image: $JAIL_IMAGE"
-  run "podman rmi '$JAIL_IMAGE'"
+# 4. Remove the images. A tag the user created on purpose is a backup: it is
+#    reported and kept, never deleted with the image.
+if [[ ${#image_ids[@]} -gt 0 ]]; then
+  for id in "${image_ids[@]}"; do
+    [[ -n "$id" ]] || continue
+    extra=""
+    for tag in $(podman image inspect --format '{{range .RepoTags}}{{.}} {{end}}' "$id" 2>/dev/null || true); do
+      [[ "$tag" == "<none>:<none>" || "$tag" == "$JAIL_IMAGE" ]] && continue
+      extra="$tag"
+      break
+    done
+    if [[ -n "$extra" ]]; then
+      echo "==> Keeping image $id: it also carries the tag $extra"
+      continue
+    fi
+    echo "==> Removing image: $id"
+    run "podman image rm -f '$id'"
+  done
 else
-  echo "==> Image $JAIL_IMAGE not found"
+  echo "    No jail images found"
 fi
 
-# 4. Remove the launcher
+# 5. Remove the launcher
 if [[ -f "$WRAPPER_PATH" ]]; then
   echo "==> Removing launcher: $WRAPPER_PATH"
   run "rm -f '$WRAPPER_PATH'"
@@ -142,7 +207,7 @@ else
   echo "==> Launcher $WRAPPER_PATH not found"
 fi
 
-# 5. Remove the jail state directory (optional)
+# 6. Remove the jail state directory (optional)
 if [[ $DELETE_DATA -eq 1 ]]; then
   if [[ -d "$JAIL_HOME" ]]; then
     echo "==> Removing jail state directory: $JAIL_HOME"
@@ -165,9 +230,9 @@ else
   echo " OpenCode Jail uninstalled"
   echo "======================================================================"
   [[ $DELETE_DATA -eq 1 ]] && echo "  State directory removed: $JAIL_HOME" || echo "  State directory kept:    $JAIL_HOME"
-  echo "  Image removed:           $JAIL_IMAGE"
+  echo "  Image removed:           $JAIL_IMAGE and the older jail images"
   echo "  Launcher removed:        $WRAPPER_PATH"
-  echo "  Containers removed:      $ADMIN_CONTAINER + any jail sessions"
+  echo "  Containers removed:      $ADMIN_CONTAINER + every jail session"
   echo
   echo "Optional: clean up unused Podman data (images, containers, networks, build cache):"
   echo "  podman system prune"

@@ -48,6 +48,7 @@ only the plugin list and the compaction switch. The container is the boundary.
 | `~/.config/opencode-jail/fcc` | `/home/node/.fcc` | read/write |
 | `~/.config/opencode-jail/magic-context.jsonc` | `/home/node/.config/cortexkit/magic-context.jsonc` | read/write |
 | `~/.config/opencode-jail/cortexkit` | `/home/node/.local/share/cortexkit` | read/write |
+| `~/.config/opencode-jail/sessions` | `/run/opencode-jail` | read/write |
 | `~/.config/opencode-jail/gitconfig` | `/home/node/.gitconfig` | read-only |
 
 ### Guards
@@ -81,16 +82,19 @@ only the plugin list and the compaction switch. The container is the boundary.
 | `~/.config/opencode-jail/fcc/.refresh-models.sh` | the model test — it runs inside the image |
 | `~/.config/opencode-jail/magic-context.jsonc` | Magic Context user config, seeded once and never overwritten |
 | `~/.config/opencode-jail/cortexkit/` | Magic Context shared store (`magic-context/context.db`) |
+| `~/.config/opencode-jail/sessions/` | one lock and one cid file per session — the session lifetime check |
 | `~/.config/opencode-jail/gitconfig` | git identity, mounted read-only |
 
 Nothing else on the host is touched: no `~/.config/opencode`, no `~/.bashrc`,
 no system packages.
 
 Removal is handled by the uninstaller script (`opencode-jail-uninstaller.sh`):
-it stops and removes all containers, removes the image, removes the launcher,
-and optionally removes the state directory with `--delete-data`. Manual
-removal is still possible — see the README (*Uninstall*). The jail creates no
-named volume; every mount is a bind mount of a directory in the state.
+it stops and removes every jail container (the managed proxy, every session —
+running or stopped), removes every jail image (the current tag, the labelled
+builds and the untagged leftovers), removes the launcher, and optionally
+removes the state directory with `--delete-data`. Manual removal is still
+possible — see the README (*Uninstall*). The jail creates no named volume;
+every mount is a bind mount of a directory in the state.
 
 ### Image
 
@@ -100,7 +104,8 @@ the flavor:
 
 - **normal** (`JAIL_FULL=0`, the default, built by plain `--update`):
   `ca-certificates`, `curl`, `git`, `jq`, `python3` (`python3-dev`,
-  `python3-venv`), `unzip`, `zip`, `findutils`, `xz-utils`; OpenCode 2
+  `python3-venv`), `unzip`, `zip`, `findutils`, `xz-utils`, `util-linux`
+  (`flock`, the session lifetime check); OpenCode 2
   (`https://opencode.ai/v2/install`, `OPENCODE_DISABLE_AUTOUPDATE=1`); `uv`
   (`https://astral.sh/uv/install.sh`) and Free Claude Code
   (`uv tool install free-claude-code`).
@@ -158,21 +163,38 @@ historian and the dreamer, so the plugin works without a provider guess.
 
 Entrypoint `/opt/opencode-jail/init.sh`: ensures the config directory
 exists, copies the seed when there is none, starts `fcc-server` when
-`JAIL_START_FCC_SERVER=1` and nothing answers on port 8082 yet, then execs
-`${OPENCODE_BIN}`. The Agency Agents are **not** in the image.
+`JAIL_START_FCC_SERVER=1` and nothing answers on port 8082 yet, then runs
+`${OPENCODE_BIN}` as a child and re-exits with its status (the entrypoint must
+stay alive as pid 1 to be able to end it). With `JAIL_SESSION_LOCK` set it also
+starts the watchdog described below. The Agency Agents are **not** in the
+image.
 
-The build is `podman build --pull=always --no-cache`: the install steps are
-`RUN` lines with fixed command lines and OpenCode's auto-update is disabled,
-so a cached build would silently reuse the old OpenCode, FCC and toolchains.
-A container keeps the image it was created from, so `--update` also recreates
-a running `opencode-jail-fcc-admin`; a running OpenCode session picks up the
-new image when it is started again.
+The build is `podman build --pull=always --no-cache`, with the labels
+`io.opencode-jail.image=true` and `io.opencode-jail.flavor=<normal|full>`: the
+install steps are `RUN` lines with fixed command lines and OpenCode's
+auto-update is disabled, so a cached build would silently reuse the old
+OpenCode, FCC and toolchains. A container keeps the image it was created from,
+so `--update` also recreates a running `opencode-jail-fcc-admin`; a stopped one
+is removed. `cleanup_old_images` then deletes every older jail image, after
+force-stopping and removing every container that still uses it (the managed
+proxy, an old session) — automatically, without a prompt. The sweep also runs
+on every other invocation (and after `--fcc-restart`), so an image pinned by a
+session is collected once that session is gone. Untagged leftovers from builds
+made before the labels existed are recognised by the jail entrypoint.
+
+A session container is temporary. The launcher stamps
+`io.opencode-jail.owner=<pid>` and `io.opencode-jail.lock=<file>` on it, holds
+a `flock` on that file while it lives and mounts `sessions/` into the
+container; `/opt/opencode-jail/init.sh` stops the container when the lock can
+be taken (the launcher is gone). The launcher traps `EXIT`, so a clean quit and
+`HUP`/`INT`/`TERM` all remove the container at once. Leftovers from a `SIGKILL`
+or a crash are removed on the next invocation, where the owner pid is dead.
 
 ### Flags
 
 | Flag | Effect |
 |------|--------|
-| `--update` | rebuild the normal image (`--pull=always --no-cache`: new base image, OpenCode, FCC), refresh the Agency Agents, recreate a running managed `fcc-server` |
+| `--update` | rebuild the normal image (`--pull=always --no-cache`: new base image, OpenCode, FCC), refresh the Agency Agents, recreate a running managed `fcc-server` (or remove a stopped one), force-stop every container that still uses an older jail image, delete those images |
 | `--full` | with `--update`, build the full image instead: the normal image plus Go, Flutter/Dart, the Android SDK, OpenJDK 17, Chromium and the native toolchain. Standalone it is an error |
 | `--agents-update` | refresh the Agency Agents only |
 | `--fcc-refresh-models` | start `fcc-server` when nothing answers on port 8082, test `FCC_MODEL_COUNT` (50) random proxy models, keep the working ones in `fcc-models.txt`, rewrite `MODEL_FALLBACKS` in `fcc/.env` |
@@ -217,6 +239,15 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
   `script -qec 'opencode-jail <path>' /dev/null`.
 - `--fcc-restart` stops a running jail session on purpose: a session with its
   own `fcc-server` would keep the old configuration alive.
+- A session dies with its terminal by design, and any jail invocation
+  force-stops a container that still uses an image it is deleting. An image
+  kept alive by a session that never exits is collected on the next run once
+  that session is gone.
+- The cleanup trusts the host PID stamped on a session as its owner. A reused
+  PID can keep a leftover alive (it is never the other way round: a live
+  session is not removed because of it). Without `flock` on the host the
+  in-terminal watchdog is unavailable and the session is only reaped on the
+  next invocation.
 
 ## Testing rules (mandatory)
 
@@ -274,6 +305,17 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
   re-downloads the current Go, Flutter and Android SDK packages, and a
   running managed `fcc-server` is recreated so the proxy does not keep the
   old image.
+- **An image is never leaked** — every jail image is labelled, every removal
+  force-stops and removes the containers that use the image first (the managed
+  proxy, a stopped one, an old session) and is verified; a failed removal is
+  reported, never swallowed. The sweep runs after an update, on every other
+  invocation and after `--fcc-restart`; the uninstaller removes all jail
+  images, not only the current tag. The one exception is deliberate: an image
+  that also carries a tag the user created (a backup) is reported and kept.
+- **A session never outlives its terminal** — the launcher holds a `flock`
+  that the container watches and traps HUP/INT/TERM; leftovers are reaped by
+  the next invocation from the dead owner pid. `--update` and every other
+  invocation force-stop a container that still uses an image being deleted.
 - **A restart must never report a false success** — `--fcc-restart` proves
   a new instance id took the port and errors out when it did not. Same for
   every step that claims something is running.
