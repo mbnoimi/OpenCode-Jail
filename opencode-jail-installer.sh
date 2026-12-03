@@ -213,7 +213,7 @@ RUN mkdir -p /opt/opencode-jail/seed /workspace /home/node/.fcc \
       /home/node/.config/cortexkit /home/node/.local/share/cortexkit \
  && chown -R node:node /opt/opencode-jail /workspace /home/node/.fcc \
       /home/node/.config/cortexkit /home/node/.local/share/cortexkit /home/node \
-      /opt/android-sdk
+ && if [ -d /opt/android-sdk ]; then chown -R node:node /opt/android-sdk; fi
 
 ENV ANDROID_HOME=/opt/android-sdk
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
