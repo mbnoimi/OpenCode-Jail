@@ -107,8 +107,9 @@ the flavor:
   `python3-venv`), `unzip`, `zip`, `findutils`, `xz-utils`, `util-linux`
   (`flock`, the session lifetime check); OpenCode 2
   (`https://opencode.ai/v2/install`, `OPENCODE_DISABLE_AUTOUPDATE=1`); `uv`
-  (`https://astral.sh/uv/install.sh`) and Free Claude Code
-  (`uv tool install free-claude-code`).
+  (`https://astral.sh/uv/install.sh`), Free Claude Code
+  (`uv tool install free-claude-code`), and Headroom
+  (`uv tool install "headroom-ai[all]"`).
 - **full** (`JAIL_FULL=1`, built by `--update --full`): the normal image plus
   OpenJDK 17 (headless), Chromium, `libusb-1.0-0`, `fonts-liberation`,
   `libglu1-mesa`, the native toolchain for Go/cgo and Flutter's Linux desktop
@@ -147,9 +148,8 @@ the normal image; when the recorded flavor was `full` it warns that the
 toolchains are about to be dropped.
 
 Seed `/opt/opencode-jail/seed/opencode.json`:
-`{"plugins":["@cortexkit/opencode-magic-context@latest"],"compaction":{"auto":false}}`
-— the plugin list, and OpenCode's own compaction off so Magic Context owns the
-context.
+`{"plugins":[{"package":"headroom-opencode","options":{"proxyUrl":"http://127.0.0.1:8787"}},{"package":"@cortexkit/opencode-magic-context@latest"}],"compaction":{"auto":false}}`
+— the plugin list (Headroom context compression + Magic Context), and OpenCode's own compaction off so Magic Context owns the context.
 
 Magic Context's user config is not in the image: the installer seeds
 `~/.config/opencode-jail/magic-context.jsonc` (only when it is missing, so the
@@ -163,11 +163,12 @@ historian and the dreamer, so the plugin works without a provider guess.
 
 Entrypoint `/opt/opencode-jail/init.sh`: ensures the config directory
 exists, copies the seed when there is none, starts `fcc-server` when
-`JAIL_START_FCC_SERVER=1` and nothing answers on port 8082 yet, then runs
-`${OPENCODE_BIN}` as a child and re-exits with its status (the entrypoint must
-stay alive as pid 1 to be able to end it). With `JAIL_SESSION_LOCK` set it also
-starts the watchdog described below. The Agency Agents are **not** in the
-image.
+`JAIL_START_FCC_SERVER=1` and nothing answers on port 8082 yet, starts the
+Headroom proxy on port 8787 when `JAIL_START_HEADROOM=1` (default) and nothing
+answers there yet, then runs `${OPENCODE_BIN}` as a child and re-exits with its
+status (the entrypoint must stay alive as pid 1 to be able to end it). With
+`JAIL_SESSION_LOCK` set it also starts the watchdog described below. The Agency
+Agents are **not** in the image.
 
 The build is `podman build --pull=always --no-cache`, with the labels
 `io.opencode-jail.image=true` and `io.opencode-jail.flavor=<normal|full>`: the
@@ -321,7 +322,7 @@ Knobs at the top of the launcher: `OPENCODE_JAIL_IMAGE` (`opencode-jail:latest`)
   every step that claims something is running.
 - **Provenance is explicit** — the build pulls `node:lts-bookworm`,
   `https://opencode.ai/v2/install`, `https://astral.sh/uv/install.sh`,
-  `free-claude-code` from PyPI, Go from `https://go.dev/dl/`, the current
+  `free-claude-code` from PyPI, `headroom-ai` from PyPI, Go from `https://go.dev/dl/`, the current
   Flutter stable from
   `https://storage.googleapis.com/flutter_infra_release/releases/`, and the
   pinned Android command-line tools plus the SDK packages from

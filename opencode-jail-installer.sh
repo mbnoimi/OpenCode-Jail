@@ -293,8 +293,9 @@ RUN curl -LsSf https://astral.sh/uv/install.sh -o /tmp/uv-install.sh \
  && sh /tmp/uv-install.sh \
  && rm -f /tmp/uv-install.sh
 RUN ~/.local/bin/uv tool install free-claude-code
+RUN ~/.local/bin/uv tool install "headroom-ai[all]"
 
-RUN printf '%s\n' '{"plugins":["@cortexkit/opencode-magic-context@latest"],"compaction":{"auto":false}}' \
+RUN printf '%s\n' '{"plugins":[{"package":"headroom-opencode@latest","options":{"proxyUrl":"http://127.0.0.1:8787"}},{"package":"@cortexkit/opencode-magic-context@latest"}],"compaction":{"auto":false}}' \
       > /opt/opencode-jail/seed/opencode.json
 
 RUN printf '%s\n' \
@@ -321,6 +322,28 @@ RUN printf '%s\n' \
       '    if ! kill -0 $FCC_PID 2>/dev/null; then' \
       '      echo "[opencode-jail] fcc-server failed to start. Log:" >&2' \
       '      cat /tmp/fcc-server.log >&2' \
+      '      exit 1' \
+      '    fi' \
+      '  fi' \
+      'fi' \
+      'if [ "${JAIL_START_HEADROOM:-1}" = "1" ]; then' \
+      '  if curl -s -o /dev/null --max-time 1 --connect-timeout 1 http://127.0.0.1:8787/ 2>/dev/null; then' \
+      '    echo "[opencode-jail] Using existing headroom proxy on :8787" >&2' \
+      '  else' \
+      '    echo "[opencode-jail] Starting headroom proxy..." >&2' \
+      '    headroom proxy --port 8787 > /tmp/headroom-proxy.log 2>&1 &' \
+      '    HEADROOM_PID=$!' \
+      '    trap "kill $HEADROOM_PID 2>/dev/null || true" EXIT' \
+      '    for i in $(seq 1 30); do' \
+      '      if curl -s -o /dev/null --max-time 1 --connect-timeout 1 http://127.0.0.1:8787/ 2>/dev/null; then' \
+      '        echo "[opencode-jail] headroom proxy ready" >&2' \
+      '        break' \
+      '      fi' \
+      '      sleep 1' \
+      '    done' \
+      '    if ! kill -0 $HEADROOM_PID 2>/dev/null; then' \
+      '      echo "[opencode-jail] headroom proxy failed to start. Log:" >&2' \
+      '      cat /tmp/headroom-proxy.log >&2' \
       '      exit 1' \
       '    fi' \
       '  fi' \
@@ -361,7 +384,7 @@ RUN printf '%s\n' \
       'wait "$SESSION_PID" || status=$?' \
       'exit "$status"' \
       > /opt/opencode-jail/init.sh \
- && chmod +x /opt/opencode-jail/init.sh
+  && chmod +x /opt/opencode-jail/init.sh
 
 WORKDIR /workspace
 ENTRYPOINT ["/opt/opencode-jail/init.sh"]

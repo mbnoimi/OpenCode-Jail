@@ -209,6 +209,11 @@ one the agent may write to.
 
 ## Good to know
 
+- **Headroom context compression** is enabled by default: the `headroom-opencode`
+  plugin is seeded in `opencode.json` and the Headroom proxy starts automatically
+  on port 8787 inside the container. It compresses tool outputs, logs and RAG
+  chunks before they reach the LLM (typically 20–60% token savings). Disable
+  with `JAIL_START_HEADROOM=0` if needed.
 - The jail state is reachable from inside — the agent can read
   `auth.json`, the seeded configuration and the Free Claude Code
   configuration. They have to be writable there, because OpenCode writes
@@ -378,6 +383,8 @@ that name in the commands above.
   <https://www.npmjs.com/package/@cortexkit/opencode-magic-context>
 - Free Claude Code (FCC) — <https://github.com/Alishahryar1/free-claude-code>
   and <https://pypi.org/project/free-claude-code/>
+- Headroom — <https://github.com/headroomlabs-ai/headroom> and
+  <https://pypi.org/project/headroom-ai/>
 - Agency Agents — <https://github.com/msitarzewski/agency-agents>
 - uv — <https://github.com/astral-sh/uv> and <https://docs.astral.sh/uv/>
 - Python — <https://www.python.org/>
